@@ -47,10 +47,10 @@ Panel {
   readonly property bool remoteEnabled: state && state.remoteEnabled === true
   readonly property color statusColor: attentionCount > 0 ? urgent : (working > 0 ? runningColor : foreground)
   readonly property string barText: {
-    if (!online) return "󰚩 ×"
-    if (attentionCount > 0) return "󰚩 " + attentionCount
-    if (working > 0) return "󰚩 " + working
-    return "󰚩 " + total
+    if (!online) return "󰔫 ×"
+    if (attentionCount > 0) return "󰔫 " + attentionCount
+    if (working > 0) return "󰔫 " + working
+    return "󰔫 " + total
   }
 
   visible: true
@@ -253,7 +253,7 @@ Panel {
 
             iconComponent: Component {
               Text {
-                text: "󰚩"
+                text: "󰔫"
                 textFormat: Text.PlainText
                 color: root.statusColor
                 font.family: root.fontFamily
