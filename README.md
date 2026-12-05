@@ -1,5 +1,7 @@
 # Herdr for Omarchy
 
+> Maintained fork of [fabean/omarchy-herdr](https://github.com/fabean/omarchy-herdr) by Josh Fabean (MIT). Upstream appears inactive; this fork keeps it maintained.
+
 An Omarchy bar widget for monitoring [Herdr](https://herdr.dev) agents. It shows active or blocked agent counts in the bar and opens a detailed, keyboard-accessible panel with the status of every agent.
 
 ![Herdr agent activity panel in the Omarchy bar](preview.png)
@@ -23,7 +25,7 @@ If core is unavailable, the plugin falls back to `herdr agent list` and the SSH 
 Review the source before installing. Omarchy plugins run as unsandboxed code inside the long-running shell process.
 
 ```bash
-omarchy plugin add https://github.com/fabean/omarchy-herdr.git --enable
+omarchy plugin add https://github.com/EdGonzz/omarchy-herdr.git --enable
 ```
 
 The widget is placed in the right bar section by default. If it was installed without `--enable`, enable it later:
@@ -34,6 +36,7 @@ omarchy plugin enable io.github.fabean.herdr --section right
 
 ## Use
 
+- The bar icon is a traffic light that reflects status by color: green while agents are working, red when any are blocked or need attention, and neutral when the herd is at rest.
 - Left-click the widget to open or close the agent panel.
 - Click an agent to show it in Herdr, including remote agents and sub-agents. The plugin raises the desktop GUI and opens it when needed. Legacy agents still focus or open the terminal-based Herdr client.
 - Right-click the widget to refresh immediately.
