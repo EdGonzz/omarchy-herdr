@@ -13,6 +13,7 @@ An Omarchy bar widget for monitoring [Herdr](https://herdr.dev) agents. It shows
 - `herdr-app` (previously `herdr-gui`) for focusing core agents in the desktop GUI
 - `jq`
 - GNU coreutils (`timeout`)
+- `pw-play` (PipeWire) for periodic attention sound reminders
 - OpenSSH when remote hosts are configured
 - An Omarchy-compatible Nerd Font for the status icons
 
@@ -43,6 +44,15 @@ omarchy plugin enable io.github.fabean.herdr --section right
 - In the panel, `Up`/`Down` (or `j`/`k`) move a highlight between agents, `Enter` or `Space` focuses the highlighted agent, `R` refreshes, and `Escape` closes. With no agent highlighted, `Enter` refreshes.
 - Each agent row shows how long the agent has been in its current state: while working, the time since it started working; for done, blocked or idle agents, the time since that state began. The label reads `now` under a minute, then `12m`, `3h`, `4d`. Sources that report no timestamp (such as the legacy `herdr agent list` fallback) show no time at all rather than an estimate.
 - When Herdr is unavailable, the widget displays an offline indicator.
+
+## Sound reminders
+
+While any agent needs attention, the plugin replays Herdr's attention sound every 5 minutes using `pw-play`:
+
+- **Triggers**: Plays the `blocked` sound whenever at least one agent is `blocked` or in `error`, and otherwise plays the `done` sound when at least one unacknowledged agent is `done`. Stays silent when all agents are `working` or `idle`, or when Herdr is offline.
+- **Acknowledgement**: Opening the agent panel acknowledges the current attention states and restarts the 5-minute clock. A pending reminder does not fire again until a new attention state appears (such as another agent blocking or finishing, or an agent leaving and re-entering an attention state).
+- **Startup**: No sound plays when the plugin loads or while the shell is starting up.
+- **Sound source**: The plugin bundles its own self-contained copies of Herdr's built-in attention MP3s in `assets/herdr-blocked.mp3` and `assets/herdr-done.mp3` (copied from the runtime files extracted by `herdr-app`), and does not touch `~/.config/herdr-app/settings.json`.
 
 ## Remote hosts
 
