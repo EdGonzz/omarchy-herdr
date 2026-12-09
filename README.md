@@ -41,6 +41,7 @@ omarchy plugin enable io.github.fabean.herdr --section right
 - Click an agent to show it in Herdr, including remote agents and sub-agents. The plugin raises the desktop GUI and opens it when needed. Legacy agents still focus or open the terminal-based Herdr client.
 - Right-click the widget to refresh immediately.
 - In the panel, `Up`/`Down` (or `j`/`k`) move a highlight between agents, `Enter` or `Space` focuses the highlighted agent, `R` refreshes, and `Escape` closes. With no agent highlighted, `Enter` refreshes.
+- Each agent row shows how long the agent has been in its current state: while working, the time since it started working; for done, blocked or idle agents, the time since that state began. The label reads `now` under a minute, then `12m`, `3h`, `4d`. Sources that report no timestamp (such as the legacy `herdr agent list` fallback) show no time at all rather than an estimate.
 - When Herdr is unavailable, the widget displays an offline indicator.
 
 ## Remote hosts
