@@ -17,30 +17,65 @@ collect_legacy() {
   jq -ce --arg host "$host" '.result.agents | select(type == "array") | map({
     name: (.name // ((.cwd // "") | rtrimstr("/") | split("/") | last) // .pane_id // "Agent"),
     status: (.agent_status // "unknown"), paneId: (.pane_id // ""),
-    cwd: (.cwd // ""), host: $host, session: "default", backend: "herdr"
+    cwd: (.cwd // ""), host: $host, session: "default", backend: "herdr", statusMs: null
   })' <<< "$response" > "$output_file" 2>/dev/null || { rm -f -- "$output_file"; return 1; }
   touch "$output_file.online"
 }
 
+# The profile owning this session's core state directory. `hc` names it after the
+# socket it exports, and falls back to "default" for the usual single-profile install.
+core_state_dir() {
+  local profile="default"
+  if [[ -n ${HC_TERMINAL_SOCKET:-} ]]; then
+    profile="$(basename -- "${HC_TERMINAL_SOCKET%/}" .sock)"
+  fi
+  [[ -n $profile ]] || profile="default"
+  printf '%s/herdr-core/%s\n' "${XDG_STATE_HOME:-$HOME/.local/state}" "$profile"
+}
+
+# `ls --json` reports no per-terminal timestamp, so read it from the core state file:
+# address -> {state, ms}. Read-only, and a missing, partial or foreign file yields {}.
+collect_status_times() {
+  local state_file
+  state_file="$(core_state_dir)/terminals.json"
+  [[ -r $state_file ]] || { printf '{}\n'; return 0; }
+  jq -c '(.terminals // {}) | if type != "object" then {} else
+      with_entries(
+        (.value | select(type == "object")) as $t |
+        ($t.status | if type == "object" then .state else . end) as $state |
+        select(($t.address | type) == "string" and $t.address != "")
+        | select(($state | type) == "string" and $state != "")
+        | select(($t.status_ms | type) == "number")
+        | {key: $t.address, value: {state: $state, ms: $t.status_ms}})
+      end' \
+    "$state_file" 2>/dev/null || printf '{}\n'
+}
+
 collect_core() {
-  local core response
+  local core response status_times
   for core in herdr-core hc; do
     command -v "$core" >/dev/null 2>&1 || continue
     # ls starts a server on demand; polling must leave a stopped core stopped.
     timeout 1s "$core" server status --json >/dev/null 2>&1 || continue
     response="$(timeout 2s "$core" ls --json 2>/dev/null)" || continue
-    jq -ce '
+    status_times="$(collect_status_times)" || status_times='{}'
+    [[ -n $status_times ]] || status_times='{}'
+    jq -ce --argjson times "$status_times" '
       .terminals | select(type == "array") | map(
         select((.state // "live") == "live") |
         (.status | if type == "object" then .state else . end) as $status |
         select(($status | type) == "string" and $status != "") |
         select((.address | type) == "string" and .address != "") |
         (.foreground.cwd // .cwd // "") as $cwd |
+        ($times[.address] // null) as $time |
         {
           name: (.name // .where // (if $cwd != "" then ($cwd | rtrimstr("/") | split("/") | last) else .address end)),
           status: $status, terminalId: .address, paneId: "", cwd: $cwd,
           host: (.address | split("/") | .[0:-1] | join("/")),
-          session: "default", backend: "core"
+          session: "default", backend: "core",
+          # Only when the state file still describes this exact status; otherwise the
+          # age would belong to a different state and must not be shown.
+          statusMs: (if ($time | type) == "object" and $time.state == $status then $time.ms else null end)
         }
       )' <<< "$response" > "$work_dir/core.json" 2>/dev/null || { rm -f -- "$work_dir/core.json"; continue; }
     remote_enabled="$(jq -r --slurpfile agents "$work_dir/core.json" '

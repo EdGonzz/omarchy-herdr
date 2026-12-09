@@ -35,6 +35,8 @@ Panel {
   })
   property bool refreshing: false
   property int selectedIndex: -1
+  // Kept current by the poll so elapsed labels re-evaluate even when the state is unchanged.
+  property double nowMs: Date.now()
 
   readonly property bool online: state && state.online === true
   readonly property int total: Number(state.total || 0)
@@ -61,6 +63,7 @@ Panel {
     try {
       var parsed = JSON.parse(String(raw || ""))
       if (parsed && typeof parsed === "object") {
+        nowMs = Date.now()
         state = parsed
         if (selectedIndex >= agents.length) selectedIndex = agents.length - 1
       }
@@ -72,6 +75,7 @@ Panel {
   function refresh() {
     if (stateProcess.running) return
     refreshing = true
+    nowMs = Date.now()
     stateProcess.running = true
   }
 
@@ -133,6 +137,23 @@ Panel {
   function statusLabel(status) {
     var text = String(status || "unknown")
     return text.charAt(0).toUpperCase() + text.slice(1)
+  }
+
+  // Elapsed time in the agent's current state, or "" when no trustworthy timestamp
+  // exists: a missing statusMs, or one in the future from clock skew, shows nothing.
+  function elapsedLabel(agent) {
+    if (!agent || typeof agent.statusMs !== "number") return ""
+    var since = agent.statusMs
+    if (!isFinite(since) || since <= 0) return ""
+    var elapsed = nowMs - since
+    if (!isFinite(elapsed) || elapsed < 0) return ""
+    var seconds = Math.floor(elapsed / 1000)
+    if (seconds < 60) return "· now"
+    var minutes = Math.floor(seconds / 60)
+    if (minutes < 60) return "· " + minutes + "m"
+    var hours = Math.floor(minutes / 60)
+    if (hours < 24) return "· " + hours + "h"
+    return "· " + Math.floor(hours / 24) + "d"
   }
 
   function heroDetail() {
@@ -394,7 +415,7 @@ Panel {
 
     Item {
       width: agentRow.width
-      implicitHeight: Math.max(agentGlyph.implicitHeight, agentLabels.implicitHeight, agentStatus.implicitHeight)
+      implicitHeight: Math.max(agentGlyph.implicitHeight, agentLabels.implicitHeight, agentStatusRow.implicitHeight)
       height: implicitHeight
 
       Rectangle {
@@ -429,7 +450,7 @@ Panel {
         id: agentLabels
         anchors.left: agentGlyph.right
         anchors.leftMargin: Style.space(10)
-        anchors.right: agentStatus.left
+        anchors.right: agentStatusRow.left
         anchors.rightMargin: Style.space(12)
         spacing: Style.space(2)
 
@@ -462,17 +483,34 @@ Panel {
         }
       }
 
-      Text {
-        id: agentStatus
+      Row {
+        id: agentStatusRow
         anchors.right: parent.right
         anchors.rightMargin: Style.space(6)
         anchors.verticalCenter: parent.verticalCenter
-        text: root.statusLabel(String(agentRow.agent.status || "unknown"))
-        textFormat: Text.PlainText
-        color: root.agentColor(String(agentRow.agent.status || "unknown"), root.dim)
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
-        font.bold: agentRow.agent.status === "blocked" || agentRow.agent.status === "error"
+        spacing: Style.space(4)
+
+        Text {
+          id: agentStatus
+          anchors.verticalCenter: parent.verticalCenter
+          text: root.statusLabel(String(agentRow.agent.status || "unknown"))
+          textFormat: Text.PlainText
+          color: root.agentColor(String(agentRow.agent.status || "unknown"), root.dim)
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          font.bold: agentRow.agent.status === "blocked" || agentRow.agent.status === "error"
+        }
+
+        Text {
+          id: agentElapsed
+          anchors.verticalCenter: parent.verticalCenter
+          visible: text !== ""
+          text: root.elapsedLabel(agentRow.agent)
+          textFormat: Text.PlainText
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+        }
       }
     }
   }

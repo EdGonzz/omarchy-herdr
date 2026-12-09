@@ -45,8 +45,17 @@ class PluginTests(unittest.TestCase):
         self.config = {}
         self.config_path = self.directory / "config.json"
         self.calls_path = self.directory / "calls.jsonl"
+        self.state_home = self.directory / "state"
+        self.state_home.mkdir()
         self.env = {**os.environ, "PATH": f"{self.bin}:/usr/bin:/bin",
-                    "MOCK_CONFIG": str(self.config_path), "MOCK_CALLS": str(self.calls_path)}
+                    "MOCK_CONFIG": str(self.config_path), "MOCK_CALLS": str(self.calls_path),
+                    "XDG_STATE_HOME": str(self.state_home)}
+        self.env.pop("HC_TERMINAL_SOCKET", None)
+
+    def write_terminals(self, terminals):
+        directory = self.state_home / "herdr-core" / "default"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "terminals.json").write_text(json.dumps({"terminals": terminals}))
 
     def reply(self, command, value, **options):
         self.config[command] = {"stdout": json.dumps(value), **options}
@@ -80,6 +89,56 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(state["agents"][0]["host"], "vps")
         self.assertEqual(state["agents"][0]["backend"], "core")
         self.assertFalse(any(call[0] in ("ssh", "herdr") for call in self.calls()))
+
+    def test_core_carries_status_time_from_the_state_file(self):
+        self.write_terminals({
+            "1": {"address": "t1", "status": {"state": "working"}, "status_ms": 1700000000000},
+            "2": {"address": "t2", "status": "done", "status_ms": 1700000001000},
+        })
+        self.reply("herdr-core", {"terminals": [
+            {"address": "t1", "status": "working"},
+            {"address": "t2", "status": "done"},
+        ]})
+        state = self.state()
+        self.assertEqual(state["agents"][0]["statusMs"], 1700000000000)
+        self.assertEqual(state["agents"][1]["statusMs"], 1700000001000)
+
+    def test_core_omits_status_time_when_absent_stale_or_stale_state(self):
+        self.write_terminals({
+            "1": {"address": "t1", "status": {"state": "working"}, "status_ms": None},
+            "2": {"address": "t2", "status": "idle", "status_ms": 1700000002000},
+            "3": {"address": "t3", "status": "working", "status_ms": 1700000003000},
+        })
+        self.reply("herdr-core", {"terminals": [
+            {"address": "t1", "status": "working"},
+            {"address": "t2", "status": "done"},
+            {"address": "t3", "status": "working"},
+            {"address": "vps/t3", "status": "working"},
+        ]})
+        state = self.state()
+        by_id = {agent["terminalId"]: agent for agent in state["agents"]}
+        self.assertIsNone(by_id["t1"]["statusMs"])
+        self.assertIsNone(by_id["t2"]["statusMs"])
+        self.assertIsNone(by_id["vps/t3"]["statusMs"])
+        self.assertEqual(by_id["t3"]["statusMs"], 1700000003000)
+
+    def test_core_survives_an_unreadable_or_partial_state_file(self):
+        directory = self.state_home / "herdr-core" / "default"
+        directory.mkdir(parents=True)
+        (directory / "terminals.json").write_text('{"terminals": {"1": ')
+        self.reply("herdr-core", {"terminals": [{"address": "t1", "status": "working"}]})
+        state = self.state()
+        self.assertEqual(state["working"], 1)
+        self.assertIsNone(state["agents"][0]["statusMs"])
+
+    def test_legacy_agents_report_no_status_time(self):
+        self.reply("herdr", {"result": {"agents": [
+            {"pane_id": "tab1:pane2", "agent_status": "working", "cwd": "/work/api"}
+        ]}})
+        self.write_terminals({"1": {"address": "tab1:pane2", "status": "working",
+                                    "status_ms": 1700000000000}})
+        state = self.state()
+        self.assertIsNone(state["agents"][0]["statusMs"])
 
     def test_core_accepts_full_status_records_and_counts_errors_and_unknown_states(self):
         self.reply("herdr-core", {"terminals": [
