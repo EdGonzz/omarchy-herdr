@@ -16,8 +16,13 @@ Panel {
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color dim: Qt.darker(foreground, 1.4)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
-  readonly property string stateCommand: (Quickshell.env("HOME") || "") + "/.config/omarchy/plugins/io.github.fabean.herdr/state.sh"
-  readonly property string focusCommand: (Quickshell.env("HOME") || "") + "/.config/omarchy/plugins/io.github.fabean.herdr/focus-agent.sh"
+  readonly property string pluginDir: (Quickshell.env("HOME") || "") + "/.config/omarchy/plugins/io.github.fabean.herdr"
+  readonly property string stateCommand: pluginDir + "/state.sh"
+  readonly property string focusCommand: pluginDir + "/focus-agent.sh"
+  readonly property string blockedSoundPath: pluginDir + "/assets/herdr-blocked.mp3"
+  readonly property string doneSoundPath: pluginDir + "/assets/herdr-done.mp3"
+  readonly property int reminderIntervalMs: 5 * 60 * 1000
+  readonly property int startupGraceMs: 15 * 1000
   readonly property string themeColorsPath: (Quickshell.env("HOME") || "") + "/.local/state/omarchy/current/theme/colors.toml"
   property color runningColor: Commons.Color.accent
 
@@ -31,12 +36,23 @@ Panel {
     idle: 0,
     unknown: 0,
     remoteEnabled: false,
+    reminder: {
+      sound: null,
+      attention: {},
+      acknowledged: {}
+    },
     agents: []
   })
   property bool refreshing: false
   property int selectedIndex: -1
   // Kept current by the poll so elapsed labels re-evaluate even when the state is unchanged.
   property double nowMs: Date.now()
+  property bool reminderReady: false
+  property var acknowledgedAttention: ({})
+  property string pendingReminderSound: ""
+  property int ackGeneration: 0
+  property int pollAckGeneration: 0
+  property bool repollNeeded: false
 
   readonly property bool online: state && state.online === true
   readonly property int total: Number(state.total || 0)
@@ -59,13 +75,98 @@ Panel {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
+  function cloneAttentionMap(source) {
+    var copy = ({})
+    if (!source || typeof source !== "object") return copy
+    for (var key in source) {
+      var entry = source[key]
+      if (!entry || typeof entry !== "object") continue
+      copy[key] = {
+        status: String(entry.status || ""),
+        statusMs: typeof entry.statusMs === "number" ? entry.statusMs : null
+      }
+    }
+    return copy
+  }
+
+  function currentAttention() {
+    return state && state.reminder && state.reminder.attention
+      ? cloneAttentionMap(state.reminder.attention)
+      : ({})
+  }
+
+  function isPrimaryReminderInstance() {
+    if (!bar || typeof bar.moduleWidgets !== "function") return true
+    var items = bar.moduleWidgets(moduleName)
+    return !items || items.length === 0 || items[0] === root
+  }
+
+  function anyPanelOpened() {
+    if (opened) return true
+    if (!bar || typeof bar.moduleWidgets !== "function") return false
+    var items = bar.moduleWidgets(moduleName)
+    if (!items) return false
+    for (var i = 0; i < items.length; i++) {
+      if (items[i] && items[i].opened) return true
+    }
+    return false
+  }
+
+  function syncReminderTimer() {
+    var shouldRun = reminderReady && !opened && pendingReminderSound !== ""
+    if (shouldRun) {
+      if (!reminderTimer.running) reminderTimer.start()
+    } else if (reminderTimer.running) {
+      reminderTimer.stop()
+    }
+  }
+
+  function acknowledgeReminder(snapshot) {
+    acknowledgedAttention = cloneAttentionMap(snapshot !== undefined ? snapshot : currentAttention())
+    pendingReminderSound = ""
+    ackGeneration += 1
+    reminderTimer.stop()
+  }
+
+  function broadcastAcknowledge(snapshot) {
+    var items = bar && typeof bar.moduleWidgets === "function"
+      ? bar.moduleWidgets(moduleName) : [root]
+    if (!items || items.length === 0) items = [root]
+    for (var i = 0; i < items.length; i++) {
+      if (items[i] && typeof items[i].acknowledgeReminder === "function") {
+        items[i].acknowledgeReminder(snapshot)
+      }
+    }
+  }
+
+  function playReminderSound() {
+    if (!reminderReady || anyPanelOpened() || !isPrimaryReminderInstance()) return
+    var sound = pendingReminderSound
+    if (sound !== "blocked" && sound !== "done") return
+    if (soundProcess.running) return
+    var soundFile = sound === "blocked" ? blockedSoundPath : doneSoundPath
+    soundProcess.command = ["pw-play", "--media-role", "Notification", soundFile]
+    soundProcess.running = true
+  }
+
   function parseState(raw) {
     try {
       var parsed = JSON.parse(String(raw || ""))
       if (parsed && typeof parsed === "object") {
         nowMs = Date.now()
+        var reminder = parsed.reminder && typeof parsed.reminder === "object" ? parsed.reminder : null
         state = parsed
         if (selectedIndex >= agents.length) selectedIndex = agents.length - 1
+        if (opened) {
+          broadcastAcknowledge(reminder && reminder.attention ? reminder.attention : ({}))
+        } else if (pollAckGeneration === ackGeneration) {
+          acknowledgedAttention = cloneAttentionMap(reminder && reminder.acknowledged ? reminder.acknowledged : ({}))
+          pendingReminderSound = reminder && reminder.sound ? String(reminder.sound) : ""
+          syncReminderTimer()
+        } else {
+          // An acknowledgement arrived while this poll was in flight; re-evaluate once it exits.
+          repollNeeded = true
+        }
       }
     } catch (e) {
       console.warn("io.github.fabean.herdr: invalid state output", e)
@@ -75,7 +176,10 @@ Panel {
   function refresh() {
     if (stateProcess.running) return
     refreshing = true
+    repollNeeded = false
     nowMs = Date.now()
+    pollAckGeneration = ackGeneration
+    stateProcess.command = [root.stateCommand, "--acknowledged", JSON.stringify(acknowledgedAttention || ({}))]
     stateProcess.running = true
   }
 
@@ -162,11 +266,16 @@ Panel {
     return total + " agents"
   }
 
-  onOpenedChanged: if (opened) {
-    refresh()
-    selectedIndex = -1
-    if (agentFlick) agentFlick.contentY = 0
-    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+  onOpenedChanged: {
+    if (opened) {
+      broadcastAcknowledge(currentAttention())
+      refresh()
+      selectedIndex = -1
+      if (agentFlick) agentFlick.contentY = 0
+      Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+    } else {
+      syncReminderTimer()
+    }
   }
 
   Process {
@@ -182,10 +291,23 @@ Panel {
     onExited: function(exitCode) {
       root.refreshing = false
       if (exitCode !== 0) console.warn("io.github.fabean.herdr: state command exited", exitCode)
+      if (root.repollNeeded) {
+        root.repollNeeded = false
+        Qt.callLater(root.refresh)
+      }
     }
   }
 
   Process { id: focusProcess }
+
+  Process {
+    id: soundProcess
+    running: false
+
+    onExited: function(exitCode) {
+      if (exitCode !== 0) console.warn("io.github.fabean.herdr: reminder sound exited", exitCode)
+    }
+  }
 
   FileView {
     path: root.themeColorsPath
@@ -194,6 +316,26 @@ Panel {
     onLoaded: root.loadRunningColor(text())
     onFileChanged: reload()
     onLoadFailed: root.runningColor = Commons.Color.accent
+  }
+
+  Timer {
+    id: startupTimer
+    interval: root.startupGraceMs
+    running: true
+    repeat: false
+    onTriggered: {
+      root.reminderReady = true
+      root.syncReminderTimer()
+    }
+  }
+
+  Timer {
+    id: reminderTimer
+    interval: root.reminderIntervalMs
+    running: false
+    repeat: true
+    triggeredOnStart: false
+    onTriggered: root.playReminderSound()
   }
 
   Timer {

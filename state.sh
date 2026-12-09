@@ -2,6 +2,23 @@
 
 set -u
 
+acknowledged_json='{}'
+while (( $# > 0 )); do
+  case "$1" in
+    --acknowledged)
+      if (( $# >= 2 )); then
+        acknowledged_json="$2"
+        shift 2
+      else
+        shift
+      fi
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+
 plugin_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 hosts_file="$plugin_dir/remote-hosts"
 work_dir="$(mktemp -d)" || exit 1
@@ -115,14 +132,36 @@ compgen -G "$work_dir/*.online" >/dev/null && any_online=true
 mapfile -t result_files < <(find "$work_dir" -maxdepth 1 -type f -name '*.json' -print)
 if (( ${#result_files[@]} == 0 )); then agents='[]'; else agents="$(jq -cs 'add // []' "${result_files[@]}")"; fi
 
-jq -cn --argjson online "$any_online" --argjson remoteEnabled "$remote_enabled" --argjson agents "$agents" '
+acknowledged="$(jq -ce 'if type == "object" then . else {} end' <<< "$acknowledged_json" 2>/dev/null)" || acknowledged='{}'
+
+jq -cn --argjson online "$any_online" --argjson remoteEnabled "$remote_enabled" --argjson agents "$agents" --argjson acknowledged "$acknowledged" '
   def rank: if .status == "blocked" or .status == "error" then 0 elif .status == "working" then 1 elif .status == "done" then 2 elif .status == "idle" then 3 else 4 end;
-  {online: ($online or ($agents | length > 0)), remoteEnabled: $remoteEnabled,
+  def agent_key: "\(.backend // "herdr")|\(.host // "")|\(if (.terminalId // "") != "" then .terminalId elif (.paneId // "") != "" then .paneId else (.name // "") end)";
+  def needs_attention: .status | IN("blocked", "error", "done");
+  def same_attention($cur; $ack):
+    ($ack | type) == "object"
+    and $ack.status == $cur.status
+    and ($cur.statusMs == null or $ack.statusMs == null or $cur.statusMs == $ack.statusMs);
+  ($online or ($agents | length > 0)) as $isOnline |
+  ($agents | map(select(.status == "blocked")) | length) as $blocked |
+  ($agents | map(select(.status == "error")) | length) as $errors |
+  ($agents | map(select(.status == "done")) | length) as $done |
+  ($agents | map(select(needs_attention) | {key: agent_key, value: {status: .status, statusMs: .statusMs}}) | from_entries) as $attention |
+  ($attention | with_entries(
+    select(same_attention(.value; $acknowledged[.key])) |
+    .value.statusMs = ($acknowledged[.key].statusMs // .value.statusMs)
+  )) as $prunedAck |
+  ($attention | to_entries | map(select($prunedAck[.key] == null))) as $unacknowledged |
+  (if ($isOnline | not) or ($unacknowledged | length == 0) then null
+   elif ($blocked > 0 or $errors > 0) then "blocked"
+   else "done" end) as $reminderSound |
+  {online: $isOnline, remoteEnabled: $remoteEnabled,
    total: ($agents | length),
    working: ($agents | map(select(.status == "working")) | length),
-   blocked: ($agents | map(select(.status == "blocked")) | length),
-   errors: ($agents | map(select(.status == "error")) | length),
-   done: ($agents | map(select(.status == "done")) | length),
+   blocked: $blocked,
+   errors: $errors,
+   done: $done,
    idle: ($agents | map(select(.status == "idle")) | length),
    unknown: ($agents | map(select(.status | IN("working", "blocked", "error", "done", "idle") | not)) | length),
+   reminder: {sound: $reminderSound, attention: $attention, acknowledged: $prunedAck},
    agents: ($agents | sort_by(rank, .host, .cwd))}'

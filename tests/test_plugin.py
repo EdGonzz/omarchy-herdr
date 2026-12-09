@@ -65,8 +65,8 @@ class PluginTests(unittest.TestCase):
         return subprocess.run([str(self.directory / name), *args], env=self.env,
                               capture_output=True, text=True, timeout=10)
 
-    def state(self):
-        result = self.run_script("state.sh")
+    def state(self, *args):
+        result = self.run_script("state.sh", *args)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
@@ -250,6 +250,152 @@ class PluginTests(unittest.TestCase):
         result = self.run_script("focus-agent.sh", "", "default", "tab1:pane2")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(["herdr", "agent", "focus", "tab1:pane2"], self.calls())
+
+    def test_reminder_selects_blocked_over_done_and_errors_trigger_blocked(self):
+        cases = [
+            ([{"address": "t1", "status": "blocked"}], "blocked"),
+            ([{"address": "t1", "status": "error"}], "blocked"),
+            ([{"address": "t1", "status": "blocked"}, {"address": "t2", "status": "done"}], "blocked"),
+            ([{"address": "t1", "status": "error"}, {"address": "t2", "status": "done"}], "blocked"),
+            ([{"address": "t1", "status": "working"}, {"address": "t2", "status": "done"}], "done"),
+        ]
+        for terminals, expected in cases:
+            with self.subTest(expected=expected, terminals=terminals):
+                self.reply("herdr-core", {"terminals": terminals})
+                state = self.state()
+                self.assertEqual(state["reminder"]["sound"], expected)
+
+    def test_reminder_stays_silent_for_working_idle_unknown_and_offline(self):
+        self.reply("herdr-core", {"terminals": [
+            {"address": "t1", "status": "working"},
+            {"address": "t2", "status": "idle"},
+            {"address": "t3", "status": "new-status"},
+        ]})
+        state = self.state()
+        self.assertIsNone(state["reminder"]["sound"])
+        self.assertEqual(state["reminder"]["attention"], {})
+
+        self.config.clear()
+        self.config["herdr"] = {"stdout": "not json"}
+        offline = self.state()
+        self.assertIsNone(offline["reminder"]["sound"])
+        self.assertEqual(offline["reminder"]["attention"], {})
+
+    def test_reminder_acknowledgement_silences_pending_until_new_attention_appears(self):
+        self.write_terminals({
+            "1": {"address": "t1", "status": "done", "status_ms": 1000},
+            "2": {"address": "t2", "status": "working", "status_ms": 1500},
+        })
+        self.reply("herdr-core", {"terminals": [
+            {"address": "t1", "status": "done"},
+            {"address": "t2", "status": "working"},
+        ]})
+        first = self.state()
+        self.assertEqual(first["reminder"]["sound"], "done")
+
+        # Opening the panel acknowledges the current attention snapshot.
+        acked = first["reminder"]["attention"]
+        second = self.state("--acknowledged", json.dumps(acked))
+        self.assertIsNone(second["reminder"]["sound"])
+        self.assertEqual(second["reminder"]["acknowledged"], acked)
+
+        # A second agent finishing triggers a new reminder even though t1 is acknowledged.
+        self.write_terminals({
+            "1": {"address": "t1", "status": "done", "status_ms": 1000},
+            "2": {"address": "t2", "status": "done", "status_ms": 2000},
+        })
+        self.reply("herdr-core", {"terminals": [
+            {"address": "t1", "status": "done"},
+            {"address": "t2", "status": "done"},
+        ]})
+        third = self.state("--acknowledged", json.dumps(acked))
+        self.assertEqual(third["reminder"]["sound"], "done")
+
+        # Acknowledge both, then t2 returns to working: shrinking must not re-alert,
+        # and t2 must be pruned so a future done state on t2 counts as new.
+        acked_both = third["reminder"]["attention"]
+        self.write_terminals({
+            "1": {"address": "t1", "status": "done", "status_ms": 1000},
+            "2": {"address": "t2", "status": "working", "status_ms": 2500},
+        })
+        self.reply("herdr-core", {"terminals": [
+            {"address": "t1", "status": "done"},
+            {"address": "t2", "status": "working"},
+        ]})
+        fourth = self.state("--acknowledged", json.dumps(acked_both))
+        self.assertIsNone(fourth["reminder"]["sound"])
+        pruned_ack = fourth["reminder"]["acknowledged"]
+        self.assertEqual(list(pruned_ack.keys()), list(acked.keys()))
+
+        # t2 finishes again (even without a timestamp): pruned, so it triggers again.
+        self.write_terminals({
+            "1": {"address": "t1", "status": "done", "status_ms": 1000},
+        })
+        self.reply("herdr-core", {"terminals": [
+            {"address": "t1", "status": "done"},
+            {"address": "t2", "status": "done"},
+        ]})
+        fifth = self.state("--acknowledged", json.dumps(pruned_ack))
+        self.assertEqual(fifth["reminder"]["sound"], "done")
+
+    def test_reminder_detects_status_change_timestamp_change_and_survives_missing_timestamp(self):
+        self.write_terminals({
+            "1": {"address": "t1", "status": "done", "status_ms": 1000},
+        })
+        self.reply("herdr-core", {"terminals": [{"address": "t1", "status": "done"}]})
+        acked = self.state()["reminder"]["attention"]
+
+        # Transiently unreadable terminals.json must not cause a false re-alert.
+        (self.state_home / "herdr-core" / "default" / "terminals.json").write_text("{broken")
+        missing_ts = self.state("--acknowledged", json.dumps(acked))
+        self.assertIsNone(missing_ts["reminder"]["sound"])
+        self.assertEqual(missing_ts["reminder"]["acknowledged"], acked)
+
+        # A newer status_ms for the same status (done -> working -> done between polls) is new.
+        self.write_terminals({
+            "1": {"address": "t1", "status": "done", "status_ms": 4000},
+        })
+        newer_ts = self.state("--acknowledged", json.dumps(acked))
+        self.assertEqual(newer_ts["reminder"]["sound"], "done")
+
+        # Changing from done to blocked is also new and escalates to the blocked sound.
+        self.write_terminals({
+            "1": {"address": "t1", "status": "blocked", "status_ms": 5000},
+        })
+        self.reply("herdr-core", {"terminals": [{"address": "t1", "status": "blocked"}]})
+        escalated = self.state("--acknowledged", json.dumps(acked))
+        self.assertEqual(escalated["reminder"]["sound"], "blocked")
+
+    def test_reminder_acknowledged_blocked_stays_silent_and_new_done_keeps_blocked_sound(self):
+        self.write_terminals({
+            "1": {"address": "t1", "status": "blocked", "status_ms": 1000},
+            "2": {"address": "t2", "status": "working", "status_ms": 1200},
+        })
+        self.reply("herdr-core", {"terminals": [
+            {"address": "t1", "status": "blocked"},
+            {"address": "t2", "status": "working"},
+        ]})
+        acked = self.state()["reminder"]["attention"]
+        self.assertIsNone(self.state("--acknowledged", json.dumps(acked))["reminder"]["sound"])
+
+        # New attention appears (t2 done) while t1 is still blocked -> use blocked sound.
+        self.write_terminals({
+            "1": {"address": "t1", "status": "blocked", "status_ms": 1000},
+            "2": {"address": "t2", "status": "done", "status_ms": 2000},
+        })
+        self.reply("herdr-core", {"terminals": [
+            {"address": "t1", "status": "blocked"},
+            {"address": "t2", "status": "done"},
+        ]})
+        after_new = self.state("--acknowledged", json.dumps(acked))
+        self.assertEqual(after_new["reminder"]["sound"], "blocked")
+
+    def test_reminder_ignores_malformed_acknowledged_argument(self):
+        self.reply("herdr-core", {"terminals": [{"address": "t1", "status": "done"}]})
+        for raw in ("not-json", "[]", "null", "42"):
+            with self.subTest(raw=raw):
+                state = self.state("--acknowledged", raw)
+                self.assertEqual(state["reminder"]["sound"], "done")
 
 
 if __name__ == "__main__":
